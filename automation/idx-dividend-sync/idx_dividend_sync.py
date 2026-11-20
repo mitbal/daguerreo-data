@@ -474,6 +474,13 @@ def _deduplicate_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return unique_events
 
 
+def _same_amount(left: str | None, right: str | None) -> bool:
+    try:
+        return Decimal(str(left)) == Decimal(str(right))
+    except InvalidOperation:
+        return False
+
+
 def sync_cash_events(repo: Path, events: list[dict[str, Any]]) -> dict[str, Any]:
     """Upsert supplied IDX cash-dividend events into ticker CSVs."""
     dividend_dir = repo / "jkse" / "dividends"
@@ -498,6 +505,18 @@ def sync_cash_events(repo: Path, events: list[dict[str, Any]]) -> dict[str, Any]
             ),
             None,
         )
+        if matching_index is None:
+            # Rows from ksei_dividend_sync.py may carry a guessed dividend_type;
+            # the same ex-date and amount is the same event, so correct it in place.
+            matching_index = next(
+                (
+                    index
+                    for index, row in enumerate(rows)
+                    if row.get("ex_date") == incoming["ex_date"]
+                    and _same_amount(row.get("dividend"), incoming["dividend"])
+                ),
+                None,
+            )
 
         if matching_index is None:
             rows.append(incoming)
