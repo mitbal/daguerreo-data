@@ -28,9 +28,11 @@ import argparse
 import json
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -43,6 +45,20 @@ KSEI_CORPORATE_ACTIONS_URL = "https://www.ksei.co.id/api/corporate_actions"
 DEFAULT_REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DAYS_BACK = 14
 DEFAULT_DAYS_AHEAD = 45
+# KSEI usually answers in about 5s but often stalls for ~60s before replying
+# (Nov 2026), so the timeouts leave room for that. The socket timeout bounds
+# connect and each read, but not the DNS lookup or a server that drips bytes,
+# so every attempt also runs under a wall-clock deadline.
+REQUEST_TIMEOUT = 75
+ATTEMPT_DEADLINE = 90
+MAX_ATTEMPTS = 3
+RETRY_BACKOFF = 2.0
+# Days are queried concurrently: one slow day no longer delays the rest.
+DEFAULT_WORKERS = 6
+# No new query or retry starts once the run has taken this long, so a run ends
+# within about this plus one ATTEMPT_DEADLINE. The next run covers the skipped
+# days because the window slides forward daily.
+DEFAULT_MAX_RUNTIME = 600
 # A row of the same amount this close to the derived ex-date is the same event
 # (IDX-sourced, or a holiday shifted the ex-date).
 NEAR_MATCH_DAYS = 4
@@ -179,25 +195,109 @@ def fetch_records_for_day(day: date) -> list[dict[str, Any]]:
         # The KSEI backend rejects requests that do not ask for JSON.
         headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"},
     )
-    with urllib.request.urlopen(request, timeout=60) as response:
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
         return json.load(response).get("data") or []
+
+
+def call_with_deadline(fn: Callable[[], Any], deadline: float) -> Any:
+    """Run ``fn`` in a daemon thread and raise TimeoutError if it overruns.
+
+    A hung lookup keeps its thread, but a daemon thread never blocks exit.
+    """
+    outcome: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as exc:  # re-raised in the caller's thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(deadline)
+    if worker.is_alive():
+        raise TimeoutError(f"no response within {deadline:g}s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def fetch_day_with_retry(
+    day: date,
+    fetch_day: Callable[[date], list[dict[str, Any]]],
+    attempts: int = MAX_ATTEMPTS,
+    backoff: float = RETRY_BACKOFF,
+    deadline: float = ATTEMPT_DEADLINE,
+    give_up_at: float | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[dict[str, Any]]:
+    """Fetch one day, retrying failures with linear backoff (2s, 4s, ...).
+
+    No retry starts after ``give_up_at`` (a ``clock`` reading).
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return call_with_deadline(lambda: fetch_day(day), deadline)
+        except Exception:
+            out_of_time = give_up_at is not None and clock() + backoff * attempt >= give_up_at
+            if attempt == attempts or out_of_time:
+                raise
+            if backoff:
+                sleep(backoff * attempt)
+    raise AssertionError("unreachable")
+
+
+_SKIPPED = object()
 
 
 def fetch_events(
     days: Iterable[date],
     fetch_day: Callable[[date], list[dict[str, Any]]] = fetch_records_for_day,
     pause: float = 0.3,
-) -> tuple[list[dict[str, str]], list[str]]:
-    """Query each day and return unique cash-dividend events plus warnings."""
+    attempts: int = MAX_ATTEMPTS,
+    backoff: float = RETRY_BACKOFF,
+    attempt_deadline: float = ATTEMPT_DEADLINE,
+    max_runtime: float | None = None,
+    workers: int = 1,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[dict[str, str]], list[str], int]:
+    """Query each weekday and return unique cash-dividend events, warnings and
+    the number of weekdays that could not be queried."""
+    weekdays = [day for day in days if day.weekday() < 5]
+    give_up_at = None if max_runtime is None else clock() + max_runtime
+
+    def query(day: date) -> tuple[date, Any]:
+        if give_up_at is not None and clock() >= give_up_at:
+            return day, _SKIPPED
+        try:
+            records: Any = fetch_day_with_retry(
+                day, fetch_day, attempts=attempts, backoff=backoff,
+                deadline=attempt_deadline, give_up_at=give_up_at, clock=clock,
+            )
+        except Exception as exc:  # one bad day should not abort the whole window
+            records = exc
+        if pause:
+            time.sleep(pause)
+        return day, records
+
+    if workers > 1:
+        # Workers never hang: every attempt is bounded by call_with_deadline.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(query, weekdays))
+    else:
+        results = [query(day) for day in weekdays]
+
     events: dict[tuple[str, str, str], dict[str, str]] = {}
     warnings: list[str] = []
-    for day in days:
-        if day.weekday() >= 5:
+    skipped = [day for day, records in results if records is _SKIPPED]
+    failed = len(skipped)
+    for day, records in results:
+        if records is _SKIPPED:
             continue
-        try:
-            records = fetch_day(day)
-        except Exception as exc:  # one bad day should not abort the whole window
-            warnings.append(f"KSEI query for {day} failed: {exc}")
+        if isinstance(records, Exception):
+            warnings.append(f"KSEI query for {day} failed: {records}")
+            failed += 1
             continue
         for record in records:
             if record.get("type_of_ca") != "CASH DIVIDEND":
@@ -210,9 +310,12 @@ def fetch_events(
                 )
                 continue
             events[(event["ticker"], event["ex_date"], event["dividend"])] = event
-        if pause:
-            time.sleep(pause)
-    return list(events.values()), warnings
+    if skipped:
+        warnings.append(
+            f"stopped after {max_runtime:g}s; {len(skipped)} weekdays not queried "
+            f"({skipped[0]} to {skipped[-1]})"
+        )
+    return list(events.values()), warnings, failed
 
 
 def sync_events(repo: Path, events: list[dict[str, str]], dry_run: bool = False) -> dict[str, Any]:
@@ -276,16 +379,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=DEFAULT_REPO, help="daguerreo-data repository path")
     parser.add_argument("--days-back", type=int, default=DEFAULT_DAYS_BACK, help="days before today to query")
     parser.add_argument("--days-ahead", type=int, default=DEFAULT_DAYS_AHEAD, help="days after today to query")
+    parser.add_argument("--max-runtime", type=float, default=DEFAULT_MAX_RUNTIME,
+                        help="seconds to spend querying KSEI before skipping the remaining days")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                        help="days to query concurrently")
     parser.add_argument("--dry-run", action="store_true", help="report changes without writing CSVs")
     parser.add_argument("--verbose", action="store_true", help="print a successful no-change check")
     args = parser.parse_args(argv)
 
     today = date.today()
     days = [today + timedelta(days=offset) for offset in range(-args.days_back, args.days_ahead + 1)]
-    events, warnings = fetch_events(days)
+    events, warnings, failed = fetch_events(days, max_runtime=args.max_runtime, workers=args.workers)
     for warning in warnings:
         print(f"KSEI dividend sync: {warning}", file=sys.stderr)
-    if not events and len(warnings) >= sum(1 for d in days if d.weekday() < 5):
+    if not events and failed >= sum(1 for d in days if d.weekday() < 5):
         print("KSEI dividend sync failed: every KSEI query failed", file=sys.stderr)
         return 1
 

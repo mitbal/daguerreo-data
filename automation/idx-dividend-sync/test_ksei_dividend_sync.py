@@ -4,6 +4,7 @@
 import csv
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import date
 from decimal import Decimal
@@ -11,7 +12,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from idx_dividend_sync import sync_cash_events
-from ksei_dividend_sync import event_from_record, fetch_events, parse_amount, sync_events
+from ksei_dividend_sync import (
+    event_from_record, fetch_day_with_retry, fetch_events, parse_amount, sync_events,
+)
 
 HEADER = "ex_date,dividend,payment_date,fiscal_year,dividend_type\n"
 
@@ -80,13 +83,101 @@ class EventFromRecordTests(unittest.TestCase):
                 raise OSError("timeout")
             return [cash, {"type_of_ca": "INTEREST", "security_code": "X"}]
 
-        events, warnings = fetch_events(
+        events, warnings, failed = fetch_events(
             [date(2026, 11, 13), date(2026, 11, 14), date(2026, 11, 16), date(2026, 11, 18)],
-            fetch_day, pause=0,
+            fetch_day, pause=0, backoff=0,
         )
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["dividend"], "1286.83")
         self.assertEqual(len(warnings), 1)
+        self.assertEqual(failed, 1)
+
+    def test_transient_failure_is_retried(self):
+        calls = []
+
+        def fetch_day(day):
+            calls.append(day)
+            if len(calls) < 3:
+                raise OSError("nodename nor servname provided")
+            return []
+
+        sleeps = []
+        records = fetch_day_with_retry(date(2026, 11, 16), fetch_day, attempts=3,
+                                       backoff=2, sleep=sleeps.append)
+        self.assertEqual(records, [])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sleeps, [2, 4])
+
+    def test_retry_gives_up_after_the_last_attempt(self):
+        calls = []
+
+        def fetch_day(day):
+            calls.append(day)
+            raise OSError("down")
+
+        with self.assertRaises(OSError):
+            fetch_day_with_retry(date(2026, 11, 16), fetch_day, attempts=2, backoff=0)
+        self.assertEqual(len(calls), 2)
+
+    def test_hung_request_is_cut_off_by_the_deadline(self):
+        release = threading.Event()
+
+        def fetch_day(day):
+            release.wait(5)  # stands in for a DNS lookup the socket timeout misses
+            return []
+
+        try:
+            with self.assertRaises(TimeoutError):
+                fetch_day_with_retry(date(2026, 11, 16), fetch_day, attempts=1,
+                                     backoff=0, deadline=0.05)
+        finally:
+            release.set()
+
+    def test_run_budget_skips_remaining_days_and_counts_them_failed(self):
+        now = [0.0]
+        queried = []
+
+        def fetch_day(day):
+            queried.append(day)
+            now[0] += 200  # each KSEI answer takes 200 fake seconds
+            return []
+
+        days = [date(2026, 11, 16), date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19)]
+        events, warnings, failed = fetch_events(days, fetch_day, pause=0, max_runtime=300,
+                                                clock=lambda: now[0])
+        self.assertEqual(queried, days[:2])
+        self.assertEqual(failed, 2)
+        self.assertIn("2 weekdays not queried (2026-11-18 to 2026-11-19)", warnings[-1])
+
+    def test_no_retry_starts_after_the_budget_runs_out(self):
+        now = [0.0]
+        calls = []
+
+        def fetch_day(day):
+            calls.append(day)
+            now[0] += 100
+            raise OSError("timed out")
+
+        with self.assertRaises(OSError):
+            fetch_day_with_retry(date(2026, 11, 16), fetch_day, attempts=3, backoff=0,
+                                 give_up_at=150, clock=lambda: now[0])
+        self.assertEqual(len(calls), 2)
+
+    def test_parallel_fetch_keeps_every_day_and_reports_failures_in_day_order(self):
+        cash = _record("ITMG", "2026-11-09", "2026-11-12", "2026-11-18",
+                       "Rasio Dividen Interim memperoleh Rp 35 (tiga puluh lima Rupiah)")
+
+        def fetch_day(day):
+            if day.day % 2:
+                raise OSError(f"down {day}")
+            return [cash]
+
+        days = [date(2026, 11, d) for d in range(16, 21)]
+        events, warnings, failed = fetch_events(days, fetch_day, pause=0, backoff=0, workers=4)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(failed, 2)
+        self.assertEqual(warnings, ["KSEI query for 2026-11-17 failed: down 2026-11-17",
+                                    "KSEI query for 2026-11-19 failed: down 2026-11-19"])
 
 
 class SyncEventsTests(unittest.TestCase):
