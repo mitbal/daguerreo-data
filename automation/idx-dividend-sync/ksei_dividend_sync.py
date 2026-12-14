@@ -66,7 +66,8 @@ NEAR_MATCH_DAYS = 4
 # securities (e.g. GIZIECF) and ETFs (X-prefixed, e.g. XCID) that the JKSE
 # folder does not track, so neither creates a new file.
 NEW_TICKER_PATTERN = re.compile(r"[A-WYZ][A-Z]{3}")
-AMOUNT_PATTERN = re.compile(r"Rp\.?\s*([0-9][0-9.,]*)\s*\(([^)]*)\)", re.IGNORECASE)
+# A whole amount may end in ",-" (e.g. "Rp 38,- (tiga puluh delapan Rupiah)").
+AMOUNT_PATTERN = re.compile(r"Rp\.?\s*([0-9][0-9.,]*)(?:\s*-)?\s*\(([^)]*)\)", re.IGNORECASE)
 DIGIT_WORDS = {
     "nol", "kosong", "satu", "dua", "tiga", "empat",
     "lima", "enam", "tujuh", "delapan", "sembilan",
@@ -76,7 +77,7 @@ DIGIT_WORDS = {
 def parse_amount(description: str) -> Decimal | None:
     """Parse the IDR-per-share amount, using the spelled-out words to find decimals.
 
-    KSEI mixes formats: "Rp 1,286.83", "Rp 35,6", "Rp 14.5", "Rp 406,16090".
+    KSEI mixes formats: "Rp 1,286.83", "Rp 35,6", "Rp 14.5", "Rp 406,16090", "Rp 38,-".
     The words in brackets settle which separator is the decimal mark: digits
     after "koma" are read one by one, so their count is the number of decimals.
     """
@@ -86,8 +87,10 @@ def parse_amount(description: str) -> Decimal | None:
     raw = match.group(1).rstrip(".,")
     words = re.findall(r"[a-z]+", match.group(2).lower())
 
-    if "koma" in words:
-        after = words[words.index("koma") + 1:]
+    # KSEI sometimes misspells "koma" (VAST: "satu kome enam empat").
+    koma_index = next((i for i, word in enumerate(words) if re.fullmatch(r"kom[a-z]", word)), None)
+    if koma_index is not None:
+        after = words[koma_index + 1:]
         decimals = 0
         for word in after:
             if word not in DIGIT_WORDS:
@@ -102,6 +105,11 @@ def parse_amount(description: str) -> Decimal | None:
             return None
         integer_part = re.sub(r"[.,]", "", raw[:decimal_index])
         normalized = f"{integer_part or '0'}.{raw[decimal_index + 1:]}"
+    elif (short_fraction := re.fullmatch(r"(.*?)[.,](\d{1,2})", raw)) is not None:
+        # Thousands groups always have three digits, so a separator followed by
+        # one or two digits is a decimal mark even if the words don't say "koma".
+        integer_part = re.sub(r"[.,]", "", short_fraction.group(1))
+        normalized = f"{integer_part or '0'}.{short_fraction.group(2)}"
     else:
         # No "koma" in the words: a whole number, so every separator groups thousands.
         normalized = re.sub(r"[.,]", "", raw)
@@ -126,8 +134,10 @@ def _infer_type(description: str, ex_date: str, history: list[dict[str, str]]) -
     """Map KSEI's wording to the CSV's dividend_type.
 
     "Dividen Interim" and "Dividen Final" are explicit. "Dividen Tunai" (cash
-    dividend) is not, so copy the type of the ticker's row nearest the same time
-    of year in earlier years, falling back to "final".
+    dividend) is not. If the ticker already paid last fiscal year's final, it is
+    an interim. Otherwise copy the type of the ticker's row nearest the same
+    time of year in earlier years, falling back to "interim" for Oct-Dec and
+    "final" before that.
     """
     lower = description.lower()
     if "interim" in lower:
@@ -135,6 +145,16 @@ def _infer_type(description: str, ex_date: str, history: list[dict[str, str]]) -
     if "final" in lower:
         return "final"
     target = date.fromisoformat(ex_date)
+    # One final a year: if a final already went ex earlier this calendar year,
+    # a later cash dividend is an interim (BNGA, BLES, ULTJ in 2026). Calendar
+    # year rather than fiscal_year, because some issuers (AMOR) have offset
+    # fiscal years and pay their final late in the year.
+    year_start = f"{target.year}-01-01"
+    if any(
+        row.get("dividend_type") == "final" and year_start <= (row.get("ex_date") or "") < ex_date
+        for row in history
+    ):
+        return "interim"
     best: tuple[int, str] | None = None
     for row in history:
         try:
@@ -147,7 +167,11 @@ def _infer_type(description: str, ex_date: str, history: list[dict[str, str]]) -
         distance = min(distance, 365 - distance)
         if distance <= 60 and (best is None or distance < best[0]):
             best = (distance, row["dividend_type"])
-    return best[1] if best else "final"
+    if best:
+        return best[1]
+    # No history near this time of year. Finals follow the AGM, held by June;
+    # across the JKSE CSVs, most Oct-Dec dividends are interims.
+    return "interim" if target.month >= 10 else "final"
 
 
 def _infer_fiscal_year(ex_date: str, dividend_type: str) -> str:

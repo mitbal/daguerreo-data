@@ -32,8 +32,13 @@ PENDING_USD_PATH = Path("automation") / "idx-dividend-sync" / "state" / "pending
 # Give KSEI this long after the payment date to publish the IDR equivalent.
 PENDING_USD_GRACE_DAYS = 30
 DATE_PATTERN = re.compile(r"\b(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\b")
+# Matches "tahun buku 2026" and the current template's "tahun buku yang
+# berakhir pada tanggal 31 Desember 2026" (English: "financial year ended
+# 31 December 2026").
 FISCAL_YEAR_PATTERN = re.compile(
-    r"(?:tahun\s+buku|fiscal(?:\s+year)?|financial\s+year)\s+(\d{4})",
+    r"(?:tahun\s+buku|fiscal(?:\s+year)?|financial\s+year)"
+    r"(?:\s+(?:yang\s+berakhir\s+pada\s+tanggal|ended|ending)(?:\s+on)?\s+\d{1,2}\s+[A-Za-z]+)?"
+    r"\s+(\d{4})",
     flags=re.IGNORECASE,
 )
 MONTHS = {
@@ -116,8 +121,40 @@ def _date_after_label(text: str, labels: tuple[str, ...]) -> str | None:
     return None
 
 
-def _schedule_distribution_dates(text: str) -> list[str] | None:
-    """Read the six table values following an IDX dividend-schedule heading."""
+def _label_pattern(*phrases: str) -> str:
+    # PDF text can break a label across lines, so any whitespace run matches.
+    return "|".join(r"\s+".join(map(re.escape, phrase.split())) for phrase in phrases)
+
+
+SCHEDULE_LABELS = re.compile(
+    "|".join(
+        f"(?P<{role}>{_label_pattern(*phrases)})"
+        for role, phrases in (
+            ("cum_regular", ("tanggal cum dividen di pasar reguler",
+                             "cum dividend date in regular", "dividend cum date in regular")),
+            ("ex_regular", ("tanggal ex dividen di pasar reguler",
+                            "ex dividend date in regular", "dividend ex date in regular")),
+            ("cum_cash", ("tanggal cum dividen di pasar tunai",
+                          "cum dividend date in cash", "dividend cum date in cash")),
+            ("ex_cash", ("tanggal ex dividen di pasar tunai",
+                         "ex dividend date in cash", "dividend ex date in cash")),
+            ("record", ("tanggal daftar pemegang saham", "recording date", "record date")),
+            ("payment", ("tanggal pembayaran dividen", "dividend payment date")),
+        )
+    ),
+    flags=re.IGNORECASE,
+)
+
+
+def _schedule_dates_by_label(text: str) -> dict[str, str] | None:
+    """Map each IDX dividend-schedule label to its date.
+
+    IDX has used two layouts. The older one lists every label and then every
+    date in the same order (record date first); the newer one puts each date
+    directly after its label (record date fifth). Reading dates by position
+    alone takes the cash-market cum date as the ex-date in the newer layout,
+    so each date is tied to its label instead.
+    """
     lower_text = text.lower()
     for heading in ("jadwal pembagian dividen", "dividend distribution schedule"):
         start = lower_text.find(heading)
@@ -128,18 +165,39 @@ def _schedule_distribution_dates(text: str) -> list[str] | None:
             marker_position = lower_text.find(marker, start)
             if marker_position >= 0:
                 end = min(end, marker_position)
-        dates: list[str] = []
+        labels = [
+            (match.start(), match.end(), match.lastgroup)
+            for match in SCHEDULE_LABELS.finditer(text, start, end)
+        ]
+        dates: list[tuple[int, str]] = []
         for match in DATE_PATTERN.finditer(text, start, end):
             day, month_name, year = match.groups()
             month = MONTHS.get(month_name.lower())
             if month is None:
                 continue
             try:
-                dates.append(date(int(year), month, int(day)).isoformat())
+                dates.append((match.start(), date(int(year), month, int(day)).isoformat()))
             except ValueError:
                 continue
-        if len(dates) >= 6:
-            return dates[:6]
+        if not labels or not dates:
+            continue
+
+        by_role: dict[str, str] = {}
+        if dates[0][0] > labels[-1][1]:
+            # Older layout: all labels, then all dates in label order.
+            if len(dates) < len(labels):
+                continue
+            for (_, _, role), (_, value) in zip(labels, dates):
+                by_role.setdefault(role, value)
+        else:
+            # Newer layout: each date follows its own label.
+            for index, (_, label_end, role) in enumerate(labels):
+                next_label = labels[index + 1][0] if index + 1 < len(labels) else end
+                value = next((value for position, value in dates if label_end <= position < next_label), None)
+                if value is not None:
+                    by_role.setdefault(role, value)
+        if by_role:
+            return by_role
     return None
 
 
@@ -263,23 +321,29 @@ def _event_from_dividend_schedule(ticker: str, schedule_text: str) -> dict[str, 
         return None
 
     amount = _dividend_per_share_after_label(schedule_text)
-    schedule_dates = _schedule_distribution_dates(schedule_text)
-    if schedule_dates is not None:
-        ex_date = schedule_dates[2]
-        payment_date = schedule_dates[5]
-    else:
-        ex_date = _date_after_label(
-            schedule_text,
-            (
-                "tanggal ex dividen di pasar reguler dan pasar negosiasi",
-                "dividend ex date in regular market and negotiation market",
-            ),
-        )
-        payment_date = _date_after_label(
-            schedule_text,
-            ("tanggal pembayaran dividen", "dividend payment date"),
-        )
+    schedule_dates = _schedule_dates_by_label(schedule_text) or {}
+    ex_date = schedule_dates.get("ex_regular") or _date_after_label(
+        schedule_text,
+        (
+            "tanggal ex dividen di pasar reguler dan pasar negosiasi",
+            "dividend ex date in regular market and negotiation market",
+        ),
+    )
+    payment_date = schedule_dates.get("payment") or _date_after_label(
+        schedule_text,
+        ("tanggal pembayaran dividen", "dividend payment date"),
+    )
     if amount is None or ex_date is None or payment_date is None:
+        return None
+    # The regular-market ex-date is the trading day after its cum date; any
+    # other ordering means the table was misread, so skip rather than guess.
+    cum_date = schedule_dates.get("cum_regular")
+    if (cum_date is not None and ex_date <= cum_date) or ex_date > payment_date:
+        print(
+            f"IDX cash-dividend sync: skipped {ticker} schedule with inconsistent dates "
+            f"(cum {cum_date}, ex {ex_date}, payment {payment_date})",
+            file=sys.stderr,
+        )
         return None
     fiscal_year_match = FISCAL_YEAR_PATTERN.search(schedule_text)
     event = {
@@ -342,6 +406,8 @@ def _announcement_dividend_events(session: Any, impersonate: str) -> list[dict[s
 
     import fitz
 
+    # Newest first, so a corrected schedule replaces the one it corrects below.
+    announcements.sort(key=lambda item: str(item.get("PublishDate") or ""), reverse=True)
     events: list[dict[str, str]] = []
     for announcement in announcements:
         ticker = str(announcement.get("Code") or "").strip().upper()
@@ -370,7 +436,30 @@ def _announcement_dividend_events(session: Any, impersonate: str) -> list[dict[s
             if event is not None:
                 events.append(event)
                 break
-    return events
+    return _drop_superseded_schedules(events)
+
+
+def _drop_superseded_schedules(events: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Keep only the newest schedule per dividend, given events newest first.
+
+    A correction (e.g. ARCI moving its ex-date) is a separate announcement with
+    the same ticker, type and amount but different dates. Within the short
+    lookback window, those three fields identify one dividend.
+    """
+    kept: list[dict[str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for event in events:
+        amount = event.get("cashDividend") or event.get("usdDividend") or ""
+        try:
+            amount = format(Decimal(amount).normalize(), "f")
+        except InvalidOperation:
+            pass
+        key = (event["code"], event["note"], amount)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(event)
+    return kept
 
 
 def ksei_idr_dividend(ticker: str, payment_date: str) -> Decimal | None:

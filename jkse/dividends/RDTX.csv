@@ -1,4 +1,5 @@
 ex_date,dividend,payment_date,fiscal_year,dividend_type
+2026-12-23,11.5,2027-01-13,2026,interim
 2026-07-02,19.4,2026-07-10,2025,final
 2026-01-09,10.0,2026-01-21,2025,interim
 2025-06-30,13.9,2025-07-10,2024,final

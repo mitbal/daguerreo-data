@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from idx_dividend_sync import (
     PENDING_USD_PATH,
+    _drop_superseded_schedules,
     _event_from_dividend_schedule,
     execute,
     fetch_cash_events,
@@ -309,6 +310,64 @@ Tanggal Pembayaran Dividen
 """
             with self.subTest(raw=raw):
                 self.assertEqual(_event_from_dividend_schedule("BSSR", schedule_text)["cashDividend"], expected)
+
+    def test_dividend_schedule_reads_ex_date_from_interleaved_layout(self):
+        # December 2026 layout (ARCI correction): each date follows its label and
+        # the record date (DPS) is fifth. Position 2 is the cash-market cum date.
+        schedule_text = """Jadwal Dividen Tunai Interim
+Perseroan menyampaikan rencana pembagian Dividen Interim untuk periode tahun buku yang berakhir pada tanggal 31 Desember 2026
+Dividen Per Saham (Jika sudah ada kepastian jumlah saham yang akan dibagi)
+IDR6
+Jadwal Pembagian Dividen:
+Tanggal Cum Dividen di Pasar Reguler dan Pasar Negosiasi
+15 Desember 2026
+Tanggal Ex Dividen di Pasar Reguler dan Pasar Negosiasi
+16 Desember 2026
+Tanggal Cum Dividen di Pasar Tunai
+17 Desember 2026
+Tanggal Ex Dividen di Pasar Tunai
+18 Desember 2026
+Tanggal Daftar Pemegang Saham (DPS) yang berhak atas dividen tunai
+17 Desember 2026
+waktu 16:00
+Tanggal Pembayaran Dividen
+22 Desember 2026
+Data Keuangan per 30 September 2026 yang mendasari pembagian Dividen adalah sebagai berikut:
+"""
+
+        event = _event_from_dividend_schedule("ARCI", schedule_text)
+
+        self.assertEqual(event["exDividend"], "2026-12-16")
+        self.assertEqual(event["paymentDate"], "2026-12-22")
+        self.assertEqual(event["cashDividend"], "6")
+        self.assertEqual(event["fiscalYear"], "2026")
+
+    def test_dividend_schedule_rejects_ex_date_not_after_cum_date(self):
+        schedule_text = """Dividen Tunai Interim tahun buku 2026
+Dividen per saham
+IDR
+10
+Jadwal Pembagian Dividen:
+Tanggal Cum Dividen di Pasar Reguler dan Pasar Negosiasi
+16 Desember 2026
+Tanggal Ex Dividen di Pasar Reguler dan Pasar Negosiasi
+15 Desember 2026
+Tanggal Pembayaran Dividen
+22 Desember 2026
+"""
+
+        self.assertIsNone(_event_from_dividend_schedule("TEST", schedule_text))
+
+    def test_corrected_schedule_supersedes_the_original(self):
+        # Newest first: the correction moved the ex-date but kept the amount.
+        corrected = {"code": "ARCI", "cashDividend": "6", "exDividend": "2026-12-16",
+                     "paymentDate": "2026-12-22", "note": "I"}
+        original = {"code": "ARCI", "cashDividend": "6.0", "exDividend": "2026-12-14",
+                    "paymentDate": "2026-12-22", "note": "I"}
+        other = {"code": "BSBK", "cashDividend": "2", "exDividend": "2026-12-16",
+                 "paymentDate": "2026-12-22", "note": "I"}
+
+        self.assertEqual(_drop_superseded_schedules([corrected, other, original]), [corrected, other])
 
     def test_dividend_schedule_marks_sub_unit_usd_per_share_amount(self):
         schedule_text = """Dividen Tunai Interim

@@ -47,6 +47,12 @@ class ParseAmountTests(unittest.TestCase):
             "Rp 3000 (tiga ribu Rupiah)": "3000",
             "Rp 1.000 (seribu Rupiah)": "1000",
             "Rp 66 (enam puluh enam Rupiah)": "66",
+            "Rp 38,- (tiga puluh delapan Rupi\nah)": "38",
+            "Rp 116,- (seratus enam belas Rupiah)": "116",
+            "Rp 1.250,- (seribu dua ratus lima puluh Rupiah)": "1250",
+            "Rp 1,64 (satu kome enam empat Rupiah)": "1.64",
+            "Rp 10,1 (sepuluh Rupiah)": "10.1",
+            "Rp 1,500 (seribu lima ratus Rupiah)": "1500",
         }
         for description, expected in cases.items():
             with self.subTest(description=description):
@@ -247,9 +253,38 @@ class SyncEventsTests(unittest.TestCase):
     def test_final_dividend_is_attributed_to_the_previous_fiscal_year(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, folder = self._repo(tmp, {})
+            sync_events(repo, [self._event("SOHO", "2026-06-03", "39.5", "Rasio Dividen Tunai")])
+            row = _rows(folder / "SOHO.csv")[0]
+            self.assertEqual((row["dividend_type"], row["fiscal_year"]), ("final", "2025"))
+
+    def test_cash_dividend_after_this_years_final_is_an_interim(self):
+        # ULTJ, BNGA, BLES 2026: the FY2025 final went ex in May, so a later
+        # "Dividen Tunai" the same year cannot be another FY2025 final.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, folder = self._repo(tmp, {"ULTJ.csv": (
+                "2026-05-04,130,2026-05-22,2025,final\n"
+                "2025-05-15,45.0,2025-05-28,2024,final\n"
+            )})
             sync_events(repo, [self._event("ULTJ", "2026-11-17", "100", "Rasio Dividen Tunai")])
             row = _rows(folder / "ULTJ.csv")[0]
-            self.assertEqual((row["dividend_type"], row["fiscal_year"]), ("final", "2025"))
+            self.assertEqual((row["dividend_type"], row["fiscal_year"]), ("interim", "2026"))
+
+    def test_offset_fiscal_year_final_follows_same_season_history(self):
+        # AMOR pays its final in November; last year's final is not this year's.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, folder = self._repo(tmp, {"AMOR.csv": (
+                "2026-02-11,13.0,2026-02-24,2026,interim\n"
+                "2025-11-14,18.5,2025-11-24,2025,final\n"
+            )})
+            sync_events(repo, [self._event("AMOR", "2026-11-13", "23", "Rasio Dividen Tunai")])
+            self.assertEqual(_rows(folder / "AMOR.csv")[0]["dividend_type"], "final")
+
+    def test_late_year_cash_dividend_without_history_defaults_to_interim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, folder = self._repo(tmp, {})
+            sync_events(repo, [self._event("JASS", "2026-12-10", "290", "Rasio Dividen Tunai")])
+            row = _rows(folder / "JASS.csv")[0]
+            self.assertEqual((row["dividend_type"], row["fiscal_year"]), ("interim", "2026"))
 
     def test_dry_run_writes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
