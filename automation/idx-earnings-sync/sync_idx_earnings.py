@@ -646,6 +646,16 @@ def read_rows(path):
         return list(csv.DictReader(f))
 
 
+def managed_tickers(csv_dir):
+    """Tickers with an income statement CSV, plus dividend payers that still need one.
+
+    Dividend payers come from the sibling ``dividends`` folder, so a newly
+    listed company gets its income statement file on the next run.
+    """
+    folders = (csv_dir, csv_dir.parent / "dividends")
+    return {p.stem.upper() for folder in folders for p in folder.glob("*.csv")}
+
+
 def atomic_write(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -653,8 +663,8 @@ def atomic_write(path, rows):
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     os.close(fd)
     try:
-        if path.exists():
-            os.chmod(tmp, path.stat().st_mode)
+        # mkstemp makes private files; a new CSV gets the usual permissions.
+        os.chmod(tmp, path.stat().st_mode if path.exists() else 0o644)
         with open(tmp, "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=CSV_HEADER, lineterminator="\n")
             w.writeheader()
@@ -956,7 +966,8 @@ def report_workbook(session, report, cache_dir, year, period, ticker, fp, deadli
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
-        "--symbols", help="comma-separated existing CSV tickers; default: all"
+        "--symbols",
+        help="comma-separated tickers with an income statement or dividend CSV; default: all",
     )
     ap.add_argument(
         "--max-items", type=int, default=100, help="maximum queued filings to process"
@@ -1013,7 +1024,7 @@ def main(argv=None):
     periods_to_discover = discovery_periods(a.period)
     today = dt.date.today()
     years = (today.year, today.year - 1)
-    managed_symbols = {p.stem.upper() for p in a.csv_dir.glob("*.csv")}
+    managed_symbols = managed_tickers(a.csv_dir)
     symbols = managed_symbols
     if a.symbols:
         requested = {
@@ -1023,11 +1034,14 @@ def main(argv=None):
         }
         unknown = requested - managed_symbols
         if unknown:
-            print(f"no existing CSV for: {', '.join(sorted(unknown))}", file=sys.stderr)
+            print(
+                f"no income statement or dividend CSV for: {', '.join(sorted(unknown))}",
+                file=sys.stderr,
+            )
             return 2
         symbols = requested
     if not symbols:
-        print("no existing CSV tickers", file=sys.stderr)
+        print("no income statement or dividend CSV tickers", file=sys.stderr)
         return 2
     if requests is None:
         print("curl_cffi is required", file=sys.stderr)
